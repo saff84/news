@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -39,6 +40,7 @@ from app.services.ai_runtime import (
     runtime_from_config,
 )
 from app.services.report_config import get_report_config
+from app.services.report_generation_gate import raise_if_cancelled
 from app.services.report_section_render import (
     build_general_news_section,
     merge_report_section_payloads,
@@ -46,6 +48,7 @@ from app.services.report_section_render import (
     try_parse_report_section,
 )
 from app.services.general_news_themes import group_general_news_by_themes, normalize_general_news_themes
+from app.services.period_sort import filter_parsed_indicators_for_period
 from app.tagging.rules import (
     effective_region_ids,
     filter_competitor_mentions,
@@ -139,6 +142,8 @@ def _general_news_theme_batch_header(
     lines = [
         f"Тема в разделе «Общие новости»: «{theme_title}».",
         f"Новостей в теме: {total_in_theme}. Саммари только по новостям ниже, только по этой теме.",
+        "Тема уже задана системой — не создавай вложенные subsections.",
+        "Положи факты в bullets (и при необходимости paragraphs). headline можно опустить или повторить название темы.",
     ]
     if batch_total > 1:
         lines.append(f"Часть {batch_index} из {batch_total} внутри темы.")
@@ -238,9 +243,16 @@ def _serialize_news_for_ai(
     return text
 
 
-def _serialize_indicators(daily: list, parsed: list) -> str:
+def _serialize_indicators(daily: list, parsed: list, *, date_from: date | None = None, date_to: date | None = None) -> str:
     """Сериализация индикаторов для ИИ: цифровые данные для аналитики (не для отображения в PDF)."""
     parts = []
+    if date_from and date_to:
+        parts.append(f"Период отчёта: {date_from} — {date_to}.")
+        parts.append(
+            "Для ключевой ставки и др. сводных: опиши уровень в этом периоде "
+            "(значение на начало/конец). Не пересказывай старые смены ставки вне периода, "
+            "кроме краткой базы «действовало с …»."
+        )
     if daily:
         parts.append("Курс CNY/RUB — числовые данные (дата, значение):")
         for r in daily:
@@ -526,12 +538,13 @@ def fetch_report_data(
             .order_by(IndicatorDaily.period_date.asc())
             .all()
         )
-        parsed_indicators = (
+        all_parsed = (
             db.query(ParsedIndicator)
             .order_by(ParsedIndicator.indicator_name.asc(), ParsedIndicator.created_at.asc())
             .limit(5000)
             .all()
         )
+        parsed_indicators = filter_parsed_indicators_for_period(all_parsed, date_from, date_to)
 
     indicator_telegram_posts = []
     if include_indicators:
@@ -800,10 +813,12 @@ def generate_report(
     date_range_days: int | None = None,
     report_month: str | None = None,
     progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """
     Generate report: fetch data, process with AI per section, return processed data for PDF.
     report_month ("YYYY-MM") — приоритет: строго данные за месяц, без смешения с другими месяцами.
+    cancel — кооперативная отмена (новый generate-stream / перезагрузка).
     """
     report_cfg = get_report_config(db)
     section_settings = parse_report_section_settings(report_cfg)
@@ -829,6 +844,7 @@ def generate_report(
     runtime = runtime_from_config(ai_cfg)
     ai_stats = AIProcessingStats()
 
+    raise_if_cancelled(cancel, step="before_fetch")
     raw = fetch_report_data(
         db,
         date_from=date_from,
@@ -875,6 +891,7 @@ def generate_report(
         data: str,
         link_hint: bool = True,
     ) -> tuple[str, dict[str, Any] | None]:
+        raise_if_cancelled(cancel, step=label)
         if not runtime.api_key or not prompt.strip():
             _emit_progress(
                 progress,
@@ -891,7 +908,8 @@ def generate_report(
                 "prompt_chars": len(prompt),
             },
         )
-        pause_before_ai_call(runtime.request_delay_seconds, label=label)
+        pause_before_ai_call(runtime.request_delay_seconds, label=label, cancel=cancel)
+        raise_if_cancelled(cancel, step=label)
         ai_stats.calls += 1
         try:
             text, payload = _process_ai_report_section(
@@ -1166,7 +1184,12 @@ def generate_report(
         result["indicator_telegram_sections"] = tg_sections
 
         prompt_ind = (ai_cfg.get("prompt_indicators") or "").strip()
-        data_str = _serialize_indicators(raw["daily_indicators"], raw["parsed_indicators"])
+        data_str = _serialize_indicators(
+            raw["daily_indicators"],
+            raw["parsed_indicators"],
+            date_from=date_from,
+            date_to=date_to,
+        )
         if prompt_ind and runtime.api_key:
             text, payload = _run_ai(
                 label="indicators",

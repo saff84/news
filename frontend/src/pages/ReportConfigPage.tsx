@@ -1,9 +1,28 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FileText, Loader2, Save, Trash2, XCircle } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FileText, Loader2, Pencil, Save, Trash2, XCircle } from "lucide-react";
 import { api, type CompetitorOut, type DeveloperOut, type RegionOut } from "../lib/api";
 import { useAuth } from "../state/auth";
 import { useToast } from "../state/toast";
 import { HintBox } from "../components/Field";
+
+const GENERATE_JOB_STORAGE_KEY = "news.reportGenerateJobId";
+
+function loadStoredJobId(): string | null {
+  try {
+    return sessionStorage.getItem(GENERATE_JOB_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredJobId(jobId: string | null) {
+  try {
+    if (jobId) sessionStorage.setItem(GENERATE_JOB_STORAGE_KEY, jobId);
+    else sessionStorage.removeItem(GENERATE_JOB_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 type GeneralNewsThemeForm = {
   title: string;
@@ -366,7 +385,14 @@ export function ReportConfigPage() {
   const [developerTab, setDeveloperTab] = useState("");
   const [regionTab, setRegionTab] = useState("");
   const [aiFilterTab, setAiFilterTab] = useState<AiFilterTab>("all");
-  const generateAbortRef = useRef<AbortController | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const resumedRef = useRef(false);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [editReportId, setEditReportId] = useState<string | null>(null);
+  const [editHtml, setEditHtml] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [editLoadBusy, setEditLoadBusy] = useState(false);
 
   const reload = async () => {
     if (!accessToken) return;
@@ -423,8 +449,164 @@ export function ReportConfigPage() {
   useEffect(() => {
     reload();
     reloadPublished();
-    return () => generateAbortRef.current?.abort();
+    return () => {
+      // Обрыв UI-стрима не отменяет job на сервере
+      streamAbortRef.current?.abort();
+    };
   }, [accessToken]);
+
+  const applyJobEvent = (ev: Record<string, unknown>) => {
+    if (ev.type === "plan") {
+      setAiStreamMeta({
+        provider: ev.provider ? String(ev.provider) : undefined,
+        model: ev.model ? String(ev.model) : undefined,
+        total: Number(ev.total_steps) || undefined,
+      });
+    }
+    if (ev.type === "ready") {
+      setPublishReady({
+        ready: ev.ready !== false,
+        message: String(ev.message || "Готово к публикации"),
+      });
+    }
+    setAiSteps((prev) => applyAiStreamEvent(prev, ev));
+  };
+
+  const attachToJob = async (jobId: string, after: number, opts?: { silent?: boolean }) => {
+    if (!accessToken) return;
+    streamAbortRef.current?.abort();
+    const ac = new AbortController();
+    streamAbortRef.current = ac;
+    setActiveJobId(jobId);
+    saveStoredJobId(jobId);
+    setGenerateBusy(true);
+    try {
+      const { result, cancelled } = await api.reports.streamGenerateJob(
+        accessToken,
+        jobId,
+        after,
+        applyJobEvent,
+        ac.signal,
+      );
+      if (cancelled) {
+        push({ variant: "error", title: "Отменено", description: "Генерация отчёта остановлена" });
+        saveStoredJobId(null);
+        setActiveJobId(null);
+        return;
+      }
+      if (result) {
+        setGenerated(result as unknown as GeneratedReport);
+        if (!opts?.silent) {
+          push({ variant: "success", title: "Готово", description: "Данные обработаны ИИ" });
+        }
+        saveStoredJobId(null);
+        setActiveJobId(null);
+      }
+    } catch (e: unknown) {
+      if (e instanceof Error && e.name === "AbortError") return;
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось сгенерировать" });
+      saveStoredJobId(null);
+      setActiveJobId(null);
+    } finally {
+      if (streamAbortRef.current === ac) {
+        setGenerateBusy(false);
+      }
+    }
+  };
+
+  const resumeGenerateJob = async () => {
+    if (!accessToken || resumedRef.current) return;
+    resumedRef.current = true;
+    try {
+      const storedId = loadStoredJobId();
+      const active = await api.reports.getActiveGenerateJob(accessToken);
+      const job = active.job;
+      const jobId = (job?.status === "running" ? job.id : null) || (job?.id === storedId ? job.id : null) || storedId;
+      if (!jobId) return;
+
+      let snap = job && job.id === jobId ? job : null;
+      if (!snap) {
+        try {
+          snap = await api.reports.getGenerateJob(accessToken, jobId);
+        } catch {
+          saveStoredJobId(null);
+          return;
+        }
+      }
+
+      if (snap.status === "complete" && snap.result) {
+        setAiSteps([]);
+        for (const ev of snap.events || []) applyJobEvent(ev);
+        setGenerated(snap.result as unknown as GeneratedReport);
+        saveStoredJobId(null);
+        setActiveJobId(null);
+        push({ variant: "success", title: "Готово", description: "Генерация завершилась, пока страница была закрыта" });
+        return;
+      }
+      if (snap.status === "cancelled" || snap.status === "error") {
+        saveStoredJobId(null);
+        if (snap.status === "error" && snap.error) {
+          push({ variant: "error", title: "Ошибка генерации", description: String(snap.error) });
+        }
+        return;
+      }
+      if (snap.status === "running") {
+        setGenerated(null);
+        setAiSteps([]);
+        setAiStreamMeta(null);
+        setPublishReady(null);
+        let after = 0;
+        for (const ev of snap.events || []) {
+          applyJobEvent(ev);
+          if (typeof ev._seq === "number") after = Number(ev._seq) + 1;
+          else after += 1;
+        }
+        push({ variant: "success", title: "Генерация продолжается", description: "Подключились к фоновому заданию после обновления страницы" });
+        await attachToJob(jobId, after, { silent: true });
+      }
+    } catch {
+      /* ignore resume errors */
+    }
+  };
+
+  useEffect(() => {
+    if (accessToken) void resumeGenerateJob();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accessToken]);
+
+  const handleStartGenerate = async () => {
+    if (!accessToken) return;
+    streamAbortRef.current?.abort();
+    setGenerateBusy(true);
+    setGenerated(null);
+    setAiSteps([]);
+    setAiStreamMeta(null);
+    setPublishReady(null);
+    setAiFilterTab("all");
+    try {
+      const started = await api.reports.startGenerateJob(accessToken, {
+        date_range_days: form.date_range_days,
+        report_month: form.report_month || undefined,
+      });
+      await attachToJob(started.id, 0);
+    } catch (e: unknown) {
+      setGenerateBusy(false);
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось запустить генерацию" });
+    }
+  };
+
+  const handleCancelGenerate = async () => {
+    if (!accessToken || !activeJobId) return;
+    setCancelBusy(true);
+    try {
+      await api.reports.cancelGenerateJob(accessToken, activeJobId);
+      push({ variant: "success", title: "Отмена", description: "Запрошена остановка генерации" });
+    } catch (e: unknown) {
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось отменить" });
+    } finally {
+      setCancelBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!generated) return;
@@ -460,6 +642,42 @@ export function ReportConfigPage() {
       push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось удалить" });
     } finally {
       setDeleteBusyId(null);
+    }
+  };
+
+  const handleOpenEditHtml = async (reportId: string) => {
+    if (!accessToken || !isAdmin) return;
+    setEditLoadBusy(true);
+    setEditReportId(reportId);
+    setEditHtml("");
+    try {
+      const r = await api.reports.getPublishedHtml(accessToken, reportId);
+      setEditHtml(r.html);
+    } catch (e: unknown) {
+      setEditReportId(null);
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось загрузить HTML" });
+    } finally {
+      setEditLoadBusy(false);
+    }
+  };
+
+  const handleSaveEditHtml = async () => {
+    if (!accessToken || !isAdmin || !editReportId) return;
+    if (!editHtml.trim()) {
+      push({ variant: "error", title: "Ошибка", description: "HTML пустой" });
+      return;
+    }
+    setEditBusy(true);
+    try {
+      await api.reports.updatePublishedHtml(accessToken, editReportId, editHtml);
+      push({ variant: "success", title: "Сохранено", description: "HTML отчёта обновлён" });
+      setEditReportId(null);
+      setEditHtml("");
+      await reloadPublished();
+    } catch (e: unknown) {
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось сохранить" });
+    } finally {
+      setEditBusy(false);
     }
   };
 
@@ -920,62 +1138,35 @@ export function ReportConfigPage() {
           <span className="text-slate-400">|</span>
           <button
             className="inline-flex items-center gap-2 rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            onClick={async () => {
-              if (!accessToken) return;
-              generateAbortRef.current?.abort();
-              const ac = new AbortController();
-              generateAbortRef.current = ac;
-              setGenerateBusy(true);
-              setGenerated(null);
-              setAiSteps([]);
-              setAiStreamMeta(null);
-              setPublishReady(null);
-              setAiFilterTab("all");
-              try {
-                const r = (await api.reports.generateStream(
-                  accessToken,
-                  {
-                    date_range_days: form.date_range_days,
-                    report_month: form.report_month || undefined,
-                  },
-                  (ev) => {
-                    if (ev.type === "plan") {
-                      setAiStreamMeta({
-                        provider: ev.provider ? String(ev.provider) : undefined,
-                        model: ev.model ? String(ev.model) : undefined,
-                        total: Number(ev.total_steps) || undefined,
-                      });
-                    }
-                    if (ev.type === "ready") {
-                      setPublishReady({
-                        ready: ev.ready !== false,
-                        message: String(ev.message || "Готово к публикации"),
-                      });
-                    }
-                    setAiSteps((prev) => applyAiStreamEvent(prev, ev));
-                  },
-                  ac.signal,
-                )) as GeneratedReport;
-                setGenerated(r);
-                push({ variant: "success", title: "Готово", description: "Данные обработаны ИИ" });
-              } catch (e: unknown) {
-                if (e instanceof Error && e.name === "AbortError") return;
-                push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось сгенерировать" });
-              } finally {
-                setGenerateBusy(false);
-              }
-            }}
+            onClick={() => void handleStartGenerate()}
             disabled={pdfBusy || generateBusy}
           >
             {generateBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
             Сгенерировать отчёт (ИИ)
           </button>
+          {generateBusy ? (
+            <button
+              type="button"
+              className="inline-flex items-center gap-2 rounded border border-red-300 bg-white px-3 py-2 text-sm text-red-700 hover:bg-red-50 disabled:opacity-50"
+              onClick={() => void handleCancelGenerate()}
+              disabled={cancelBusy || !activeJobId}
+              title="Остановить фоновую генерацию"
+            >
+              {cancelBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />}
+              Отмена генерации
+            </button>
+          ) : null}
           {saveSuccess ? <span className="text-sm text-emerald-600">Сохранено</span> : null}
         </div>
 
         {(generateBusy || aiSteps.length > 0) ? (
           <div className="mt-4 rounded border border-slate-200 bg-slate-50 p-3">
             <h3 className="text-sm font-semibold text-slate-800">Обмен данными с ИИ</h3>
+            {generateBusy && activeJobId ? (
+              <p className="mt-1 text-xs text-emerald-700">
+                Фоновая генерация · job {activeJobId}. Можно обновить страницу — прогресс подтянется снова.
+              </p>
+            ) : null}
             {aiStreamMeta ? (
               <p className="mt-1 text-xs text-slate-600">
                 {aiStreamMeta.provider || "—"} / {aiStreamMeta.model || "—"}
@@ -1153,25 +1344,99 @@ export function ReportConfigPage() {
                     {item.public_path}
                   </a>
                   {isAdmin ? (
-                    <button
-                      type="button"
-                      className="ml-auto inline-flex items-center gap-1 rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
-                      disabled={deleteBusyId === item.id}
-                      onClick={() => handleDeletePublished(item.id)}
-                      title="Удалить отчёт"
-                    >
-                      {deleteBusyId === item.id ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-3 w-3" />
-                      )}
-                      Удалить
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="ml-auto inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        disabled={editLoadBusy || editBusy}
+                        onClick={() => handleOpenEditHtml(item.id)}
+                        title="Редактировать HTML"
+                      >
+                        {editLoadBusy && editReportId === item.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Pencil className="h-3 w-3" />
+                        )}
+                        Править
+                      </button>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
+                        disabled={deleteBusyId === item.id}
+                        onClick={() => handleDeletePublished(item.id)}
+                        title="Удалить отчёт"
+                      >
+                        {deleteBusyId === item.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3 w-3" />
+                        )}
+                        Удалить
+                      </button>
+                    </>
                   ) : null}
                 </li>
               );
             })}
           </ul>
+        </div>
+      ) : null}
+
+      {editReportId ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-lg bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b px-4 py-3">
+              <h3 className="text-sm font-semibold text-slate-800">Правка HTML отчёта</h3>
+              <button
+                type="button"
+                className="rounded px-2 py-1 text-sm text-slate-600 hover:bg-slate-100"
+                onClick={() => {
+                  if (editBusy) return;
+                  setEditReportId(null);
+                  setEditHtml("");
+                }}
+              >
+                Закрыть
+              </button>
+            </div>
+            <p className="border-b px-4 py-2 text-xs text-slate-500">
+              Меняйте текст внутри HTML. Сохранение сразу обновляет публичную страницу /reports/….
+            </p>
+            {editLoadBusy ? (
+              <div className="flex flex-1 items-center justify-center p-8 text-sm text-slate-500">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Загрузка…
+              </div>
+            ) : (
+              <textarea
+                className="min-h-[50vh] flex-1 resize-y border-0 p-4 font-mono text-xs leading-relaxed text-slate-800 outline-none"
+                value={editHtml}
+                onChange={(e) => setEditHtml(e.target.value)}
+                spellCheck={false}
+              />
+            )}
+            <div className="flex justify-end gap-2 border-t px-4 py-3">
+              <button
+                type="button"
+                className="rounded border px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+                disabled={editBusy}
+                onClick={() => {
+                  setEditReportId(null);
+                  setEditHtml("");
+                }}
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="inline-flex items-center gap-2 rounded bg-violet-700 px-3 py-1.5 text-sm text-white hover:bg-violet-800 disabled:opacity-50"
+                disabled={editBusy || editLoadBusy || !editHtml.trim()}
+                onClick={handleSaveEditHtml}
+              >
+                {editBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                Сохранить
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
 

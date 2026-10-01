@@ -1145,6 +1145,113 @@ export const api = {
       }>(`/api/reports/published?limit=${limit}`, { method: "GET" }, accessToken),
     deletePublished: (accessToken: string, reportId: string) =>
       request<{ ok: boolean }>(`/api/reports/published/${encodeURIComponent(reportId)}`, { method: "DELETE" }, accessToken),
+    getPublishedHtml: (accessToken: string, reportId: string) =>
+      request<{ id: string; html: string }>(
+        `/api/reports/published/${encodeURIComponent(reportId)}/html`,
+        { method: "GET" },
+        accessToken,
+      ),
+    updatePublishedHtml: (accessToken: string, reportId: string, html: string) =>
+      request<{
+        id: string;
+        filename: string;
+        public_path: string;
+        title: string;
+        date_from: string;
+        date_to: string;
+        report_month: string | null;
+        created_at: string;
+        updated_at?: string;
+      }>(
+        `/api/reports/published/${encodeURIComponent(reportId)}/html`,
+        { method: "PUT", body: JSON.stringify({ html }) },
+        accessToken,
+      ),
+    startGenerateJob: (
+      accessToken: string,
+      params?: { date_from?: string; date_to?: string; date_range_days?: number; report_month?: string },
+    ) =>
+      request<{ id: string; status: string; params: Record<string, unknown> }>(
+        "/api/reports/generate-jobs",
+        { method: "POST", body: JSON.stringify(params || {}) },
+        accessToken,
+      ),
+    getActiveGenerateJob: (accessToken: string) =>
+      request<{
+        job: null | {
+          id: string;
+          status: string;
+          event_count: number;
+          events: Array<Record<string, unknown>>;
+          error?: string | null;
+          result?: Record<string, unknown>;
+          params?: Record<string, unknown>;
+        };
+      }>("/api/reports/generate-jobs/active", { method: "GET" }, accessToken),
+    getGenerateJob: (accessToken: string, jobId: string) =>
+      request<{
+        id: string;
+        status: string;
+        event_count: number;
+        events: Array<Record<string, unknown>>;
+        error?: string | null;
+        result?: Record<string, unknown>;
+        params?: Record<string, unknown>;
+      }>(`/api/reports/generate-jobs/${encodeURIComponent(jobId)}`, { method: "GET" }, accessToken),
+    cancelGenerateJob: (accessToken: string, jobId: string) =>
+      request<{ id: string; status: string; cancel_requested: boolean }>(
+        `/api/reports/generate-jobs/${encodeURIComponent(jobId)}/cancel`,
+        { method: "POST", body: "{}" },
+        accessToken,
+      ),
+    streamGenerateJob: async (
+      accessToken: string,
+      jobId: string,
+      after: number,
+      onEvent: (event: Record<string, unknown>) => void,
+      signal?: AbortSignal,
+    ) => {
+      const res = await fetch(
+        resolveApiUrl(`/api/reports/generate-jobs/${encodeURIComponent(jobId)}/stream?after=${after}`),
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal,
+        },
+      );
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || `HTTP ${res.status}`);
+      }
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Нет тела ответа");
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let result: Record<string, unknown> | null = null;
+      let cancelled = false;
+      let lastSeq = after - 1;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() || "";
+        for (const chunk of chunks) {
+          for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            const ev = JSON.parse(line.slice(6)) as Record<string, unknown>;
+            if (typeof ev._seq === "number") lastSeq = Number(ev._seq);
+            onEvent(ev);
+            if (ev.type === "complete" && ev.result) result = ev.result as Record<string, unknown>;
+            if (ev.type === "error") {
+              if (ev.cancelled) cancelled = true;
+              else throw new Error(String(ev.message || "Ошибка генерации"));
+            }
+          }
+        }
+      }
+      return { result, cancelled, lastSeq };
+    },
     generateStream: async (
       accessToken: string,
       params: { date_from?: string; date_to?: string; date_range_days?: number; report_month?: string } | undefined,

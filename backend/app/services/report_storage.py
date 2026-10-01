@@ -150,3 +150,50 @@ def list_published_reports(*, limit: int = 30) -> list[dict[str, Any]]:
         if len(items) >= limit:
             break
     return items
+
+
+def _resolve_html_path(report_id: str) -> tuple[Path, dict[str, Any]] | None:
+    rid = (report_id or "").strip()
+    if not rid:
+        return None
+    d = _reports_dir()
+    meta_path = d / f"{rid}.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    html_name = str(data.get("filename") or f"{rid}.html")
+    html_path = d / html_name
+    if not html_path.is_file():
+        return None
+    return html_path, data
+
+
+def get_published_html(report_id: str) -> str | None:
+    resolved = _resolve_html_path(report_id)
+    if not resolved:
+        return None
+    html_path, _ = resolved
+    return html_path.read_text(encoding="utf-8")
+
+
+def update_published_html(report_id: str, html: str) -> dict[str, Any] | None:
+    """Перезаписать HTML опубликованного отчёта. Возвращает meta или None."""
+    resolved = _resolve_html_path(report_id)
+    if not resolved:
+        return None
+    html_path, data = resolved
+    text = html if isinstance(html, str) else str(html)
+    if not text.strip():
+        raise ValueError("HTML пустой")
+    html_path.write_text(text, encoding="utf-8")
+    data = dict(data)
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    meta_path = _reports_dir() / f"{(report_id or '').strip()}.json"
+    meta_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    log.info("updated published report html", extra={"report_id": report_id})
+    return data

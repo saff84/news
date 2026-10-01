@@ -59,8 +59,18 @@ def runtime_from_config(cfg: dict[str, Any]) -> AIRuntimeSettings:
     )
 
 
-def pause_before_ai_call(delay_seconds: float, *, label: str) -> None:
+def pause_before_ai_call(
+    delay_seconds: float,
+    *,
+    label: str,
+    cancel: Any = None,
+) -> None:
     if delay_seconds <= 0:
         return
     log.info("AI pause %.1fs before %s", delay_seconds, label)
-    time.sleep(delay_seconds)
+    if cancel is not None:
+        from app.services.report_generation_gate import interruptible_sleep
+
+        interruptible_sleep(delay_seconds, cancel)
+    else:
+        time.sleep(delay_seconds)

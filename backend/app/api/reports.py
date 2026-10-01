@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
-import threading
 from datetime import date
 from typing import Any
 
@@ -15,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_role
-from app.db import SessionLocal, get_db
+from app.db import get_db
 from app.models.auth import Role, User
 from app.services.report_html_builder import build_report_html
 from app.services.pdf_builder import build_report_pdf
@@ -28,7 +26,14 @@ from app.services.report_generator import (
     get_report_data_for_pdf,
 )
 from app.services.indicator_telegram_report import build_indicator_telegram_sections
-from app.services.report_storage import delete_published_report, list_published_reports, save_published_html
+from app.services.report_storage import (
+    delete_published_report,
+    get_published_html,
+    list_published_reports,
+    save_published_html,
+    update_published_html,
+)
+from app.services.report_generate_jobs import job_store, params_from_payload
 
 log = logging.getLogger(__name__)
 
@@ -468,47 +473,135 @@ def delete_published(
     return {"ok": True}
 
 
-@router.post("/generate-stream")
-def generate_stream(
+class ReportPublishedHtmlUpdateIn(BaseModel):
+    html: str = Field(..., min_length=1, description="Полный HTML отчёта после правок")
+
+
+@router.get("/published/{report_id}/html")
+def get_published_html_api(
+    report_id: str,
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST, Role.VIEWER)),
+) -> dict[str, str]:
+    """Прочитать HTML опубликованного отчёта для редактирования."""
+    html = get_published_html(report_id)
+    if html is None:
+        raise HTTPException(status_code=404, detail="Отчёт не найден")
+    return {"id": report_id, "html": html}
+
+
+@router.put("/published/{report_id}/html")
+def update_published_html_api(
+    report_id: str,
+    payload: ReportPublishedHtmlUpdateIn,
+    user: User = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    """Сохранить правки в уже опубликованный HTML-отчёт."""
+    meta = update_published_html(report_id, payload.html)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Отчёт не найден")
+    return meta
+
+
+@router.post("/generate-jobs")
+def start_generate_job(
     payload: ReportGenerateIn | None = Body(default=None),
     user: User = Depends(require_role(Role.ADMIN, Role.ANALYST)),
-) -> StreamingResponse:
+) -> dict[str, Any]:
     """
-    Генерация отчёта с SSE: план шагов ИИ, отправка/получение по каждому разделу, complete с результатом.
+    Запустить фоновую генерацию отчёта.
+    Job продолжает работу после F5; отмена — только через /cancel.
     """
     p = payload or ReportGenerateIn()
+    params = params_from_payload(p)
+    # JSON-friendly snapshot
+    params_out = {
+        "date_from": str(params["date_from"]) if params.get("date_from") else None,
+        "date_to": str(params["date_to"]) if params.get("date_to") else None,
+        "date_range_days": params.get("date_range_days"),
+        "report_month": params.get("report_month"),
+    }
+    job = job_store.start(user_id=str(user.id), params=params, cancel_previous=True)
+    return {"id": job.id, "status": job.status, "params": params_out}
+
+
+@router.get("/generate-jobs/active")
+def get_active_generate_job(
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST, Role.VIEWER)),
+) -> dict[str, Any]:
+    """Активный (running) job или последний — для resume после F5."""
+    _ = user
+    job = job_store.active_or_latest()
+    if not job:
+        return {"job": None}
+    snap = job.snapshot(include_result=job.status == "complete")
+    snap["params"] = _json_params(snap.get("params") or {})
+    return {"job": snap}
+
+
+def _json_params(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "date_from": str(params["date_from"]) if params.get("date_from") else None,
+        "date_to": str(params["date_to"]) if params.get("date_to") else None,
+        "date_range_days": params.get("date_range_days"),
+        "report_month": params.get("report_month"),
+    }
+
+
+@router.get("/generate-jobs/{job_id}")
+def get_generate_job(
+    job_id: str,
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST, Role.VIEWER)),
+) -> dict[str, Any]:
+    _ = user
+    job = job_store.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job не найден")
+    snap = job.snapshot(include_result=True)
+    snap["params"] = _json_params(snap.get("params") or {})
+    return snap
+
+
+@router.post("/generate-jobs/{job_id}/cancel")
+def cancel_generate_job(
+    job_id: str,
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST)),
+) -> dict[str, Any]:
+    _ = user
+    job = job_store.cancel(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job не найден")
+    return {"id": job.id, "status": job.status, "cancel_requested": True}
+
+
+@router.get("/generate-jobs/{job_id}/stream")
+def stream_generate_job(
+    job_id: str,
+    after: int = 0,
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST, Role.VIEWER)),
+) -> StreamingResponse:
+    """
+    SSE по job: сначала replay событий с индекса after, затем live.
+    Обрыв соединения НЕ отменяет генерацию.
+    """
+    _ = user
+    job = job_store.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job не найден")
+    start_after = max(0, after)
 
     def event_stream():
-        event_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
-
-        def progress(ev: dict[str, Any]) -> None:
-            event_q.put(ev)
-
-        def run() -> None:
-            db = SessionLocal()
-            try:
-                result = generate_report(
-                    db,
-                    date_from=p.date_from,
-                    date_to=p.date_to,
-                    date_range_days=p.date_range_days,
-                    report_month=p.report_month,
-                    progress=progress,
-                )
-                event_q.put({"type": "complete", "result": result})
-            except Exception as e:
-                event_q.put({"type": "error", "message": str(e)})
-            finally:
-                db.close()
-                event_q.put(None)
-
-        threading.Thread(target=run, daemon=True).start()
-
+        idx = start_after
         while True:
-            ev = event_q.get()
-            if ev is None:
+            batch, status = job.wait_events_after(idx, timeout=2.0)
+            if batch:
+                for ev in batch:
+                    idx = int(ev.get("_seq", idx)) + 1
+                    # не отдаём служебный _seq клиенту как обязательный, но оставляем
+                    yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+                continue
+            if status != "running":
                 break
-            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            yield ": keepalive\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -517,5 +610,44 @@ def generate_stream(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/generate-stream")
+def generate_stream(
+    payload: ReportGenerateIn | None = Body(default=None),
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST)),
+) -> StreamingResponse:
+    """
+    Совместимость: стартует фоновый job и сразу стримит его события.
+    F5 больше не отменяет job — используйте POST .../cancel.
+    """
+    p = payload or ReportGenerateIn()
+    job = job_store.start(user_id=str(user.id), params=params_from_payload(p), cancel_previous=True)
+
+    def event_stream():
+        # Первый event — id job для resume на клиенте
+        yield f"data: {json.dumps({'type': 'job', 'job_id': job.id}, ensure_ascii=False)}\n\n"
+        idx = 0
+        while True:
+            batch, status = job.wait_events_after(idx, timeout=2.0)
+            if batch:
+                for ev in batch:
+                    idx = int(ev.get("_seq", idx)) + 1
+                    yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+                continue
+            if status != "running":
+                break
+            yield ": keepalive\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Report-Job-Id": job.id,
         },
     )

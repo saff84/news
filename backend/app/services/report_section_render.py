@@ -130,24 +130,29 @@ def merge_report_section_payloads(sections: list[dict[str, Any]]) -> dict[str, A
     if not clean:
         return {}
     if len(clean) == 1:
-        return clean[0]
+        # Даже один батч: поднять subsections в bullets/paragraphs
+        paragraphs, bullets = _flatten_theme_body(clean[0])
+        out = dict(clean[0])
+        out["paragraphs"] = paragraphs
+        out["bullets"] = bullets
+        out["subsections"] = []
+        return out
 
     merged: dict[str, Any] = {
         "headline": clean[0].get("headline") or "Общие новости",
         "lead": clean[0].get("lead"),
         "paragraphs": [],
         "bullets": [],
+        "subsections": [],
         "closing": clean[-1].get("closing"),
     }
     seen_bullets: set[str] = set()
     for sec in clean:
-        for p in sec.get("paragraphs") or []:
-            pt = str(p).strip()
+        paragraphs, bullets = _flatten_theme_body(sec)
+        for pt in paragraphs:
             if pt and pt not in merged["paragraphs"]:
                 merged["paragraphs"].append(pt)
-        for b in sec.get("bullets") or []:
-            if not isinstance(b, dict):
-                continue
+        for b in bullets:
             t = str(b.get("text") or "").strip()
             if not t:
                 continue
@@ -157,6 +162,46 @@ def merge_report_section_payloads(sections: list[dict[str, Any]]) -> dict[str, A
             seen_bullets.add(key)
             merged["bullets"].append(b)
     return merged
+
+
+def _flatten_theme_body(payload: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Собрать paragraphs/bullets темы, включая содержимое AI-subsections (иначе тема пропадала)."""
+    p = sanitize_section_dict(payload)
+    paragraphs = [str(x).strip() for x in (p.get("paragraphs") or []) if str(x).strip()]
+    bullets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add_bullet(b: dict[str, Any]) -> None:
+        t = str(b.get("text") or "").strip()
+        if not t:
+            return
+        key = t.lower()[:160]
+        if key in seen:
+            return
+        seen.add(key)
+        bullets.append(b)
+
+    for b in p.get("bullets") or []:
+        if isinstance(b, dict):
+            _add_bullet(b)
+    for sub in p.get("subsections") or []:
+        if not isinstance(sub, dict):
+            continue
+        st = str(sub.get("title") or "").strip()
+        for para in sub.get("paragraphs") or []:
+            pt = str(para).strip()
+            if pt:
+                paragraphs.append(pt if not st else f"{st}: {pt}")
+        for b in sub.get("bullets") or []:
+            if not isinstance(b, dict):
+                continue
+            t = str(b.get("text") or "").strip()
+            if not t:
+                continue
+            if st and not t.lower().startswith(st.lower()):
+                b = {**b, "text": f"{st}: {t}"}
+            _add_bullet(b)
+    return paragraphs, bullets
 
 
 def build_general_news_section(theme_results: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
@@ -169,12 +214,11 @@ def build_general_news_section(theme_results: list[tuple[str, dict[str, Any]]]) 
         if not payload:
             continue
         p = sanitize_section_dict(payload)
-        bullets = list(p.get("bullets") or [])
-        paragraphs = list(p.get("paragraphs") or [])
+        paragraphs, bullets = _flatten_theme_body(p)
         if not bullets and not paragraphs:
             continue
         subsections.append({"title": title, "paragraphs": paragraphs, "bullets": bullets})
-        if i == 0:
+        if headline is None:
             headline = p.get("headline")
             lead = p.get("lead")
         if p.get("closing"):
