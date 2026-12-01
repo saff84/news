@@ -113,6 +113,8 @@ def build_report_pdf(
     news_general: list | None = None,
     daily_indicators: list,
     parsed_indicators: list,
+    chart_daily_indicators: list | None = None,
+    chart_parsed_indicators: list | None = None,
     regions: list,
     processed_indicators: str | None = None,
     processed_news: str | None = None,
@@ -136,6 +138,8 @@ def build_report_pdf(
     cfg = report_config or {}
     period_from = period.get("date_from", "")
     period_to = period.get("date_to", "")
+    chart_daily = daily_indicators if chart_daily_indicators is None else chart_daily_indicators
+    chart_parsed = parsed_indicators if chart_parsed_indicators is None else chart_parsed_indicators
 
     buf = BytesIO()
     doc = SimpleDocTemplate(
@@ -166,7 +170,7 @@ def build_report_pdf(
 
     # Индикаторы — Telegram (ввод жилья / МКД) и графики
     has_tg = bool(indicator_telegram_sections)
-    if daily_indicators or parsed_indicators or has_tg:
+    if chart_daily or chart_parsed or has_tg:
         story.append(Paragraph("<b>Индикаторы</b>", h2_style))
         story.append(Spacer(1, 0.3 * cm))
 
@@ -212,17 +216,17 @@ def build_report_pdf(
                 story.append(Spacer(1, 0.35 * cm))
         story.append(Spacer(1, 0.3 * cm))
 
-    if daily_indicators:
+    if chart_daily:
         story.append(Paragraph("<b>Курс CNY/RUB</b>", h3_style))
-        dates = [str(r.period_date) for r in daily_indicators]
-        values = [float(r.value) for r in daily_indicators]
+        dates = [str(r.period_date) for r in chart_daily]
+        values = [float(r.value) for r in chart_daily]
         chart = _make_line_chart(values, dates)
         if chart:
             story.append(chart)
             story.append(Spacer(1, 0.5 * cm))
 
     # Parsed indicators — по каждому показателю график
-    if parsed_indicators:
+    if chart_parsed:
         from collections import defaultdict
 
         def _period_key(p: str) -> tuple:
@@ -241,7 +245,7 @@ def build_report_pdf(
             return (9999, 99, 99)
 
         by_name: dict[str, list] = defaultdict(list)
-        for r in parsed_indicators:
+        for r in chart_parsed:
             by_name[r.indicator_name].append(r)
         for ind_name, rows in sorted(by_name.items()):
             if not rows:
@@ -257,7 +261,7 @@ def build_report_pdf(
 
     # Выводы ИИ по индикаторам — под графиками
     if (processed_indicators_json or (processed_indicators and processed_indicators.strip())) and (
-        daily_indicators or parsed_indicators
+        chart_daily or chart_parsed
     ):
         pi = processed_indicators_json if isinstance(processed_indicators_json, dict) else None
         append_section_json_to_pdf_story(

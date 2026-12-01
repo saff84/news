@@ -92,17 +92,18 @@ def call_openrouter(
 ) -> str:
     """
     Call OpenRouter chat completions.
-    Combines prompt + data into user message.
+    Sends the prompt as system instructions and the data as a user message.
     Returns validated content string.
     """
     validate_request(api_key=api_key, model=model, prompt=prompt, data=data)
 
     data_truncated = _truncate(data)
-    user_content = f"{prompt.strip()}\n\n--- Данные ---\n\n{data_truncated}"
-
     payload = {
         "model": model.strip(),
-        "messages": [{"role": "user", "content": user_content}],
+        "messages": [
+            {"role": "system", "content": prompt.strip()},
+            {"role": "user", "content": f"--- Данные ---\n\n{data_truncated}"},
+        ],
         "max_tokens": 4096,
         "temperature": 0.3,
     }
@@ -164,10 +165,12 @@ def call_provider(
 
     validate_request(api_key=api_key, model=model, prompt=prompt, data=data)
     data_truncated = _truncate(data)
-    user_content = f"{prompt.strip()}\n\n--- Данные ---\n\n{data_truncated}"
     payload = {
         "model": model.strip(),
-        "messages": [{"role": "user", "content": user_content}],
+        "messages": [
+            {"role": "system", "content": prompt.strip()},
+            {"role": "user", "content": f"--- Данные ---\n\n{data_truncated}"},
+        ],
         "max_tokens": AI_MAX_OUTPUT_TOKENS,
         "temperature": 0.3,
     }

@@ -10,6 +10,7 @@ from app.models.domain import Competitor, Developer, Region
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD_CHAR_CLASS = "a-z0-9а-яё"
 _SHORT_TERM_MAX_LEN = 3
+_MIN_REGION_MATCH_SCORE = 3.0
 
 # Слишком общие слова — дают ложные регионы (ДНР с «Республика», сравнение городов в теле).
 _GENERIC_GEO_TERMS = frozenset(
@@ -159,7 +160,7 @@ def _pick_regions_from_scores(
         return list(source_region_ids or [])
     ranked = sorted(scores.items(), key=lambda x: -x[1])
     top_id, top_score = ranked[0]
-    if top_score < 1.0:
+    if top_score < _MIN_REGION_MATCH_SCORE:
         return list(source_region_ids or [])
 
     picked = [top_id]

@@ -54,3 +54,14 @@ def test_resolve_uses_title_parameter():
     title = "Самаре не грозит дефицит новостроек"
     result = resolve_region_ids(body, [volga.id], [volga, dfo], title=title)
     assert result == [volga.id]
+
+
+def test_body_only_incidental_city_mention_does_not_assign_region():
+    dfo = _region("Дальневосточный ФО", ["Владивосток", "Приморский край"])
+    result = resolve_region_ids(
+        "По всей стране обсуждают цены, включая Владивосток.",
+        [],
+        [dfo],
+        title="Общероссийская оценка цен на жильё",
+    )
+    assert result == []

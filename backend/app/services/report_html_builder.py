@@ -71,6 +71,8 @@ def build_report_html(
     news_general: list | None = None,
     daily_indicators: list,
     parsed_indicators: list,
+    chart_daily_indicators: list | None = None,
+    chart_parsed_indicators: list | None = None,
     regions: list,
     processed_indicators: str | None = None,
     processed_news: str | None = None,
@@ -99,11 +101,13 @@ def build_report_html(
     footer = escape(cfg.get("footer_text", ""))
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    cny_x = [str(r.period_date) for r in daily_indicators]
-    cny_y = [float(r.value) for r in daily_indicators]
+    chart_daily = daily_indicators if chart_daily_indicators is None else chart_daily_indicators
+    chart_parsed = parsed_indicators if chart_parsed_indicators is None else chart_parsed_indicators
+    cny_x = [str(r.period_date) for r in chart_daily]
+    cny_y = [float(r.value) for r in chart_daily]
 
     parsed_by_name: dict[str, dict[str, list]] = {}
-    for r in parsed_indicators or []:
+    for r in chart_parsed or []:
         name = str(r.indicator_name)
         if name not in parsed_by_name:
             parsed_by_name[name] = {"x": [], "y": []}
@@ -256,3 +260,65 @@ def build_report_html(
   </script>
 </body>
 </html>"""
+
+
+def report_chart_indicator_names(html: str) -> list[str]:
+    """Read parsed-indicator series names from a generated report's chart payload."""
+    import re
+
+    match = re.search(r"const parsed = (.*?);\s*const holder = document\.getElementById", html, re.DOTALL)
+    if not match:
+        raise ValueError("В HTML отчёта не найдены данные графиков индикаторов")
+    try:
+        parsed = json.loads(match.group(1))
+    except json.JSONDecodeError as exc:
+        raise ValueError("Не удалось прочитать данные графиков индикаторов") from exc
+    if not isinstance(parsed, dict) or any(not isinstance(name, str) for name in parsed):
+        raise ValueError("Некорректный формат данных графиков индикаторов")
+    return sorted(parsed)
+
+
+def replace_report_chart_data(
+    html: str,
+    *,
+    daily_indicators: list,
+    parsed_indicators: list,
+) -> str:
+    """Replace only the chart data declarations in a generated report HTML."""
+    import re
+
+    chart_by_name: dict[str, dict[str, list]] = {}
+    for row in parsed_indicators:
+        name = str(row.indicator_name)
+        series = chart_by_name.setdefault(name, {"x": [], "y": []})
+        series["x"].append(str(row.period))
+        series["y"].append(float(row.value))
+    for series in chart_by_name.values():
+        pairs = sorted(zip(series["x"], series["y"]), key=lambda pair: period_sort_key(pair[0]))
+        series["x"] = [pair[0] for pair in pairs]
+        series["y"] = [pair[1] for pair in pairs]
+
+    cny_x = [str(row.period_date) for row in daily_indicators]
+    cny_y = [float(row.value) for row in daily_indicators]
+    html, x_count = re.subn(
+        r"const cnyX = .*?;",
+        lambda _: f"const cnyX = {_json(cny_x)};",
+        html,
+        count=1,
+    )
+    html, y_count = re.subn(
+        r"const cnyY = .*?;",
+        lambda _: f"const cnyY = {_json(cny_y)};",
+        html,
+        count=1,
+    )
+    html, parsed_count = re.subn(
+        r"const parsed = .*?;\s*const holder = document\.getElementById",
+        lambda _: f"const parsed = {_json(chart_by_name)};\n    const holder = document.getElementById",
+        html,
+        count=1,
+        flags=re.DOTALL,
+    )
+    if x_count != 1 or y_count != 1 or parsed_count != 1:
+        raise ValueError("Не удалось безопасно обновить данные графиков в HTML отчёта")
+    return html

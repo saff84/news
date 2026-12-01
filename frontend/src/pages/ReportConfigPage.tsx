@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FileText, Loader2, Pencil, Save, Trash2, XCircle } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FileText, Loader2, Pencil, RefreshCw, Save, Trash2, XCircle } from "lucide-react";
 import { api, type CompetitorOut, type DeveloperOut, type RegionOut } from "../lib/api";
 import { useAuth } from "../state/auth";
 import { useToast } from "../state/toast";
@@ -379,6 +379,7 @@ export function ReportConfigPage() {
   const [aiStreamMeta, setAiStreamMeta] = useState<{ provider?: string; model?: string; total?: number } | null>(null);
   const [publishReady, setPublishReady] = useState<{ ready: boolean; message: string } | null>(null);
   const [deleteBusyId, setDeleteBusyId] = useState<string | null>(null);
+  const [chartRefreshBusyId, setChartRefreshBusyId] = useState<string | null>(null);
   const [resultTab, setResultTab] = useState<ResultTab>("general");
   const [generalSubTab, setGeneralSubTab] = useState<GeneralSubTab>("news");
   const [competitorTab, setCompetitorTab] = useState("");
@@ -646,6 +647,24 @@ export function ReportConfigPage() {
       push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось удалить" });
     } finally {
       setDeleteBusyId(null);
+    }
+  };
+
+  const handleRefreshPublishedCharts = async (reportId: string) => {
+    if (!accessToken || !isAdmin) return;
+    setChartRefreshBusyId(reportId);
+    try {
+      const result = await api.reports.refreshPublishedCharts(accessToken, reportId);
+      await reloadPublished();
+      push({
+        variant: "success",
+        title: "Графики обновлены",
+        description: `Текст отчёта сохранён без изменений; точек CNY/RUB: ${result.daily_points}, остальных индикаторов: ${result.parsed_points}`,
+      });
+    } catch (e: unknown) {
+      push({ variant: "error", title: "Ошибка", description: e instanceof Error ? e.message : "Не удалось обновить графики" });
+    } finally {
+      setChartRefreshBusyId(null);
     }
   };
 
@@ -1352,7 +1371,21 @@ export function ReportConfigPage() {
                       <button
                         type="button"
                         className="ml-auto inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                        disabled={editLoadBusy || editBusy}
+                        disabled={chartRefreshBusyId === item.id || editLoadBusy || editBusy}
+                        onClick={() => handleRefreshPublishedCharts(item.id)}
+                        title="Обновить исторические графики, не трогая AI-саммари"
+                      >
+                        {chartRefreshBusyId === item.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        Обновить графики
+                      </button>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        disabled={chartRefreshBusyId === item.id || editLoadBusy || editBusy}
                         onClick={() => handleOpenEditHtml(item.id)}
                         title="Редактировать HTML"
                       >

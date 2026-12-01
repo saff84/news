@@ -48,7 +48,7 @@ from app.services.report_section_render import (
     try_parse_report_section,
 )
 from app.services.general_news_themes import group_general_news_by_themes, normalize_general_news_themes
-from app.services.period_sort import filter_parsed_indicators_for_period
+from app.services.period_sort import filter_parsed_indicators_for_period, period_bounds, period_sort_key
 from app.tagging.rules import (
     effective_region_ids,
     filter_competitor_mentions,
@@ -68,11 +68,18 @@ _AI_LINK_INSTRUCTION = (
     "\n\nИнструкция по ответу: при ссылке на конкретную публикацию используй Markdown "
     "[краткий текст](URL) ровно с тем URL, который указан во входных данных. Не выдумывай ссылки."
 )
+_REGION_SUMMARY_GUARDRAILS = """Обязательные правила регионального раздела:
+- Учитывай только события, прямо относящиеся к указанному региону; одно случайное упоминание города в общероссийской новости не подтверждает событие в регионе.
+- Используй только сведения из переданных новостей. Не делай общих выводов о спросе, ценах, инфраструктуре, активности рынка или присутствии девелопера без прямых подтверждений.
+- Фактические тезисы размещай в bullets с citations на URL из входных данных. Не добавляй факты в lead, paragraphs или closing.
+- Не оценивай интенсивность новостного фона и не делай прогнозов без достаточных данных.
+- Если во входе нет подтверждённых региональных событий, верни JSON с headline, равным названию региона, и пустыми lead, paragraphs, bullets, subsections и closing."""
 
 # Максимум новостей за период в отчёте (самые свежие по published_at).
 MAX_NEWS_ITEMS_PER_REPORT = 5000
 # Лимит блока «Данные» для ИИ (~40–55k tokens ru, запас под промпт и ответ в 128k context).
 AI_NEWS_DATA_BUDGET_CHARS = 72_000
+REPORT_CHART_CNY_HISTORY_DAYS = 90
 
 
 def _news_published_sort_key(n: Any) -> datetime:
@@ -195,6 +202,7 @@ def _serialize_news_for_ai(
     *,
     competitor_names: dict[str, str] | None = None,
     section_subject: str | None = None,
+    subject_instruction: str | None = None,
     snippet_chars: int = 400,
     max_chars: int | None = None,
     total_count: int | None = None,
@@ -205,11 +213,14 @@ def _serialize_news_for_ai(
     def build_lines(batch: list, *, snip_len: int) -> list[str]:
         lines: list[str] = []
         if section_subject:
+            lines.append(f"Заголовок раздела отчёта: «{section_subject}».")
             lines.append(
-                f"Заголовок раздела отчёта: «{section_subject}». "
-                f"Саммари должно относиться только к этому конкуренту/компании. "
-                f"Не описывай других участников рынка и не включай в саммари новости про них, "
-                f"даже если они упомянуты в тексте."
+                subject_instruction
+                or (
+                    f"Саммари должно относиться только к этому конкуренту/компании. "
+                    f"Не описывай других участников рынка и не включай в саммари новости про них, "
+                    f"даже если они упомянуты в тексте."
+                )
             )
             lines.append("")
         if total > len(batch):
@@ -618,6 +629,49 @@ def fetch_report_data(
     }
 
 
+def fetch_report_chart_indicators(
+    db: Session,
+    *,
+    date_to: date,
+    parsed_indicator_names: set[str],
+) -> tuple[list[IndicatorDaily], list[ParsedIndicator]]:
+    """Fetch historical chart context without widening the period sent to AI."""
+    cny_start = date_to - timedelta(days=REPORT_CHART_CNY_HISTORY_DAYS - 1)
+    daily = (
+        db.query(IndicatorDaily)
+        .filter(
+            IndicatorDaily.series == IndicatorSeries.CNY_RUB,
+            IndicatorDaily.period_date >= cny_start,
+            IndicatorDaily.period_date <= date_to,
+        )
+        .order_by(IndicatorDaily.period_date.asc())
+        .all()
+    )
+
+    names = {name.strip() for name in parsed_indicator_names if name and name.strip()}
+    if not names:
+        return daily, []
+
+    cutoff = (date_to.year, date_to.month, date_to.day)
+    rows = (
+        db.query(ParsedIndicator)
+        .filter(ParsedIndicator.indicator_name.in_(names))
+        .all()
+    )
+    grouped: dict[str, list[ParsedIndicator]] = defaultdict(list)
+    for row in rows:
+        start, end = period_bounds(str(row.period or ""))
+        if start == (9999, 99, 99) or end > cutoff:
+            continue
+        grouped[row.indicator_name].append(row)
+
+    parsed: list[ParsedIndicator] = []
+    for name in sorted(grouped):
+        history = sorted(grouped[name], key=lambda row: period_sort_key(str(row.period or "")))
+        parsed.extend(history)
+    return daily, parsed
+
+
 def get_report_data_for_pdf(
     db: Session,
     *,
@@ -642,6 +696,11 @@ def get_report_data_for_pdf(
         include_indicators=include_indicators,
         include_regions=include_regions,
     )
+    chart_daily_indicators, chart_parsed_indicators = fetch_report_chart_indicators(
+        db,
+        date_to=date_to,
+        parsed_indicator_names={row.indicator_name for row in raw["parsed_indicators"]},
+    ) if include_indicators else ([], [])
     news = raw["news"]
     regions_list = raw["regions"]
     region_map = {str(r.id): r.name for r in regions_list}
@@ -765,6 +824,8 @@ def get_report_data_for_pdf(
         "news_by_channel": news_by_channel,
         "daily_indicators": raw["daily_indicators"],
         "parsed_indicators": raw["parsed_indicators"],
+        "chart_daily_indicators": chart_daily_indicators,
+        "chart_parsed_indicators": chart_parsed_indicators,
         "indicator_telegram_sections": build_indicator_telegram_sections(
             db, raw.get("indicator_telegram_posts") or []
         ),
@@ -817,15 +878,16 @@ def _process_ai_report_section(
     ИИ с инструкцией вернуть JSON-секцию; при успешном разборе — markdown + dict для HTML/PDF.
     При ошибке парсинга — сырой ответ модели и json=None.
     """
-    tail = REPORT_SECTION_JSON_INSTRUCTION
+    instructions = prompt.strip()
     if link_hint:
-        tail = _AI_LINK_INSTRUCTION + tail
+        instructions += _AI_LINK_INSTRUCTION
+    instructions += REPORT_SECTION_JSON_INSTRUCTION
     raw = process_section_with_ai(
         provider=provider,
         api_key=api_key,
         model=model,
-        prompt=prompt,
-        data=data + tail,
+        prompt=instructions,
+        data=data,
         max_retries=max_retries,
         retry_base_seconds=retry_base_seconds,
         log_label=log_label,
@@ -1265,6 +1327,8 @@ def generate_report(
 
     if section_settings.include_regions:
         prompt_reg = (ai_cfg.get("prompt_regions") or "").strip()
+        if prompt_reg:
+            prompt_reg = f"{prompt_reg}\n\n{_REGION_SUMMARY_GUARDRAILS}"
         region_id_by_name = {v: uuid.UUID(k) for k, v in region_map.items()}
         for rname, items in sorted(region_groups.items()):
             if not items:
@@ -1280,13 +1344,18 @@ def generate_report(
             entity_data = _serialize_news_for_ai(
                 scoped,
                 section_subject=rname,
+                subject_instruction=(
+                    f"Саммари относится только к региону «{rname}». "
+                    "Случайное упоминание города или округа в общероссийской новости не делает её региональным событием. "
+                    "Не используй такую новость как факт о регионе."
+                ),
                 max_chars=AI_NEWS_DATA_BUDGET_CHARS,
             )
             if prompt_reg and runtime.api_key:
                 text, payload = _run_ai(
                     label=f"region:{rname}",
                     title=f"Регион: {rname}",
-                    prompt=prompt_reg,
+                    prompt=f"{prompt_reg}\n\nРегион отчёта: «{rname}».",
                     data=entity_data,
                 )
                 result["processed_regions_by_name"][rname] = text

@@ -1143,6 +1143,13 @@ export const api = {
           created_at: string;
         }>;
       }>(`/api/reports/published?limit=${limit}`, { method: "GET" }, accessToken),
+    refreshPublishedCharts: (accessToken: string, reportId: string) =>
+      request<{
+        id: string;
+        updated_at?: string;
+        daily_points: number;
+        parsed_points: number;
+      }>(`/api/reports/published/${encodeURIComponent(reportId)}/refresh-charts`, { method: "POST" }, accessToken),
     deletePublished: (accessToken: string, reportId: string) =>
       request<{ ok: boolean }>(`/api/reports/published/${encodeURIComponent(reportId)}`, { method: "DELETE" }, accessToken),
     getPublishedHtml: (accessToken: string, reportId: string) =>

@@ -15,13 +15,18 @@ from sqlalchemy.orm import Session
 from app.core.deps import require_role
 from app.db import get_db
 from app.models.auth import Role, User
-from app.services.report_html_builder import build_report_html
+from app.services.report_html_builder import (
+    build_report_html,
+    replace_report_chart_data,
+    report_chart_indicator_names,
+)
 from app.services.pdf_builder import build_report_pdf
 from app.services.report_config import get_report_config
 from app.services.report_section_settings import apply_section_filters_to_generated, parse_report_section_settings
 from app.services.report_generator import (
     _parse_report_month,
     fetch_report_data,
+    fetch_report_chart_indicators,
     generate_report,
     get_report_data_for_pdf,
 )
@@ -29,6 +34,7 @@ from app.services.indicator_telegram_report import build_indicator_telegram_sect
 from app.services.report_storage import (
     delete_published_report,
     get_published_html,
+    get_published_report_meta,
     list_published_reports,
     save_published_html,
     update_published_html,
@@ -168,6 +174,15 @@ def _build_html_report_data(
             include_indicators=report_cfg.get("include_indicators", True),
             include_regions=False,
         )
+        chart_daily_indicators, chart_parsed_indicators = (
+            fetch_report_chart_indicators(
+                db,
+                date_to=date_to,
+                parsed_indicator_names={row.indicator_name for row in raw["parsed_indicators"]},
+            )
+            if report_cfg.get("include_indicators", True)
+            else ([], [])
+        )
         data = {
             "news": [],
             "news_by_competitor": {},
@@ -177,6 +192,8 @@ def _build_html_report_data(
             "news_by_channel": {},
             "daily_indicators": raw["daily_indicators"],
             "parsed_indicators": raw["parsed_indicators"],
+            "chart_daily_indicators": chart_daily_indicators,
+            "chart_parsed_indicators": chart_parsed_indicators,
             "indicator_telegram_sections": build_indicator_telegram_sections(
                 db, raw.get("indicator_telegram_posts") or []
             ),
@@ -487,6 +504,44 @@ def get_published_html_api(
     if html is None:
         raise HTTPException(status_code=404, detail="Отчёт не найден")
     return {"id": report_id, "html": html}
+
+
+@router.post("/published/{report_id}/refresh-charts")
+def refresh_published_report_charts(
+    report_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    """Refresh historical chart data without regenerating the report or AI summaries."""
+    meta = get_published_report_meta(report_id)
+    html = get_published_html(report_id)
+    if meta is None or html is None:
+        raise HTTPException(status_code=404, detail="Отчёт не найден или его метаданные повреждены")
+    try:
+        date_to = date.fromisoformat(str(meta.get("date_to") or ""))
+        indicator_names = set(report_chart_indicator_names(html))
+        daily, parsed = fetch_report_chart_indicators(
+            db,
+            date_to=date_to,
+            parsed_indicator_names=indicator_names,
+        )
+        refreshed_html = replace_report_chart_data(
+            html,
+            daily_indicators=daily,
+            parsed_indicators=parsed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    updated = update_published_html(report_id, refreshed_html)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Отчёт не найден")
+    return {
+        "id": report_id,
+        "updated_at": updated.get("updated_at"),
+        "daily_points": len(daily),
+        "parsed_points": len(parsed),
+    }
 
 
 @router.put("/published/{report_id}/html")

@@ -181,6 +181,19 @@ def get_published_html(report_id: str) -> str | None:
     return html_path.read_text(encoding="utf-8")
 
 
+def get_published_report_meta(report_id: str) -> dict[str, Any] | None:
+    """Read metadata for a published report."""
+    paths = _resolve_published_paths(report_id)
+    if not paths:
+        return None
+    meta_path, _ = paths
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def update_published_html(report_id: str, html: str) -> dict[str, Any] | None:
     """Перезаписать HTML опубликованного отчёта. Meta обновляет updated_at."""
     paths = _resolve_published_paths(report_id)
