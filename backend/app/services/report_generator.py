@@ -243,15 +243,39 @@ def _serialize_news_for_ai(
     return text
 
 
+def _format_parsed_period_for_ai(period: str, *, date_from: date, date_to: date) -> str:
+    """
+    Переписать метку периода для ИИ: диапазоны вроде «16 февраля — 27 апреля»
+    не должны уходить как «динамика месяца», если это лишь база до отчётного периода.
+    """
+    from app.services.period_sort import period_bounds
+
+    raw = (period or "").strip()
+    start, end = period_bounds(raw)
+    from_k = (date_from.year, date_from.month, date_from.day)
+    to_k = (date_to.year, date_to.month, date_to.day)
+    if start == (9999, 99, 99):
+        return raw or "—"
+
+    end_label = raw.split(" - ", 1)[1].strip() if " - " in raw else raw
+    if end < from_k:
+        return f"действующее на начало периода отчёта (установлено с {end_label})"
+    if start < from_k <= end:
+        return f"действует в периоде отчёта (с {end_label})"
+    if from_k <= start <= to_k:
+        return raw
+    return raw
+
+
 def _serialize_indicators(daily: list, parsed: list, *, date_from: date | None = None, date_to: date | None = None) -> str:
     """Сериализация индикаторов для ИИ: цифровые данные для аналитики (не для отображения в PDF)."""
     parts = []
     if date_from and date_to:
         parts.append(f"Период отчёта: {date_from} — {date_to}.")
         parts.append(
-            "Для ключевой ставки и др. сводных: опиши уровень в этом периоде "
-            "(значение на начало/конец). Не пересказывай старые смены ставки вне периода, "
-            "кроме краткой базы «действовало с …»."
+            "Для ключевой ставки и др. сводных: опиши уровень В ЭТОМ периоде. "
+            "Строки с пометкой «действующее на начало периода» — только база (кратко «действует с …»), "
+            "не описывай смены ставки до начала отчётного периода как динамику месяца."
         )
     if daily:
         parts.append("Курс CNY/RUB — числовые данные (дата, значение):")
@@ -260,7 +284,13 @@ def _serialize_indicators(daily: list, parsed: list, *, date_from: date | None =
     if parsed:
         parts.append("Сводные показатели — числовые данные (показатель, период, значение):")
         for r in parsed:
-            parts.append(f"  {r.indicator_name},{r.period},{float(r.value)}{r.unit or ''}")
+            period_raw = str(getattr(r, "period", "") or "")
+            if date_from and date_to:
+                period_label = _format_parsed_period_for_ai(period_raw, date_from=date_from, date_to=date_to)
+            else:
+                period_label = period_raw
+            unit = getattr(r, "unit", None) or ""
+            parts.append(f"  {r.indicator_name}: {float(r.value)}{unit} — {period_label}")
     return "\n".join(parts) if parts else "(нет данных за период)"
 
 
@@ -303,6 +333,27 @@ def _serialize_clusters(db: Session, clusters: list[NewsItemCluster]) -> str:
             lines.append(f"  Похожая: [{rp}] [{rt}]({ru})" if ru else f"  Похожая: [{rp}] {rt}")
         lines.append("")
     return "\n".join(lines).strip()
+
+
+def _theme_fallback_payload(theme_title: str, theme_items: list) -> dict[str, Any]:
+    """Если ИИ не вернул структуру — сохранить тему списком ссылок, чтобы раздел не пропал."""
+    bullets: list[dict[str, Any]] = []
+    for n in sorted(
+        theme_items,
+        key=lambda x: (x.published_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )[:15]:
+        t = (getattr(n, "title", None) or "Без заголовка").replace("\n", " ").strip()
+        u = (getattr(n, "url", None) or "").strip()
+        cites = [{"url": u, "label": "источник"}] if u else []
+        bullets.append({"text": t, "citations": cites})
+    return {
+        "headline": theme_title,
+        "lead": None,
+        "paragraphs": [],
+        "bullets": bullets,
+        "closing": None,
+    }
 
 
 def _simple_news_summary_linked(items: list, *, title: str) -> str:
@@ -733,6 +784,7 @@ def process_section_with_ai(
     max_retries: int = 0,
     retry_base_seconds: float = 5.0,
     log_label: str = "report-section",
+    cancel: threading.Event | None = None,
 ) -> str:
     """Process section with AI. Returns processed text or raises AIValidationError."""
     return call_provider(
@@ -744,6 +796,7 @@ def process_section_with_ai(
         max_retries=max_retries,
         retry_base_seconds=retry_base_seconds,
         log_label=log_label,
+        cancel=cancel,
     )
 
 
@@ -758,6 +811,7 @@ def _process_ai_report_section(
     max_retries: int = 0,
     retry_base_seconds: float = 5.0,
     log_label: str = "report-section",
+    cancel: threading.Event | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """
     ИИ с инструкцией вернуть JSON-секцию; при успешном разборе — markdown + dict для HTML/PDF.
@@ -775,6 +829,7 @@ def _process_ai_report_section(
         max_retries=max_retries,
         retry_base_seconds=retry_base_seconds,
         log_label=log_label,
+        cancel=cancel,
     )
     d = try_parse_report_section(raw)
     if d:
@@ -922,6 +977,7 @@ def generate_report(
                 max_retries=runtime.max_retries,
                 retry_base_seconds=runtime.retry_base_seconds,
                 log_label=label,
+                cancel=cancel,
             )
             ai_stats.succeeded += 1
             preview = (text or "").strip().replace("\n", " ")[:400]
@@ -1152,7 +1208,10 @@ def generate_report(
                     fallback_texts.append(text)
                 merged_theme = merge_report_section_payloads(batch_payloads) if batch_payloads else {}
                 if merged_theme:
+                    # Даже если ИИ положил всё в subsections — flatten внутри build_general_news_section
                     theme_results.append((theme_title, merged_theme))
+                elif theme_items:
+                    theme_results.append((theme_title, _theme_fallback_payload(theme_title, theme_items)))
             merged = build_general_news_section(theme_results)
             if merged:
                 result["processed_news_json"] = merged

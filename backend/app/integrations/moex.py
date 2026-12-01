@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import ssl
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
@@ -19,7 +20,14 @@ def _parse_marketdata_row(columns: list[str], row: list) -> dict[str, object]:
     return {columns[i]: row[i] for i in range(min(len(columns), len(row)))}
 
 
-def fetch_cny_rub_tom(*, timeout_s: float = 20.0) -> MoexRate:
+def _create_ssl_context(ca_bundle: str | None = None) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    if ca_bundle:
+        context.load_verify_locations(cafile=ca_bundle)
+    return context
+
+
+def fetch_cny_rub_tom(*, timeout_s: float = 20.0, ca_bundle: str | None = None) -> MoexRate:
     """
     Fetch CNY/RUB rate from MOEX ISS (FX market, CETS board, TOM settlement).
     Uses free, delayed marketdata fields.
@@ -29,7 +37,13 @@ def fetch_cny_rub_tom(*, timeout_s: float = 20.0) -> MoexRate:
         "securities/CNYRUB_TOM.json"
         "?iss.meta=off&iss.only=marketdata&marketdata.columns=SECID,LAST,WAPRICE,UPDATETIME"
     )
-    r = httpx.get(url, timeout=timeout_s, follow_redirects=True, headers={"User-Agent": "NewsIntParser/0.1"})
+    r = httpx.get(
+        url,
+        timeout=timeout_s,
+        follow_redirects=True,
+        headers={"User-Agent": "NewsIntParser/0.1"},
+        verify=_create_ssl_context(ca_bundle),
+    )
     r.raise_for_status()
     payload = r.json()
 

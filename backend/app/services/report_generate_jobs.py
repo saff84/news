@@ -93,6 +93,15 @@ class GenerateJobStore:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def active(self) -> GenerateJob | None:
+        with self._lock:
+            if not self._active_id:
+                return None
+            job = self._jobs.get(self._active_id)
+            if job and job.status == "running":
+                return job
+            return None
+
     def latest(self) -> GenerateJob | None:
         with self._lock:
             if not self._jobs:
@@ -103,7 +112,10 @@ class GenerateJobStore:
         a = self.active()
         if a:
             return a
-        return self.latest()
+        latest = self.latest()
+        if latest and latest.status in ("complete", "error", "cancelled", "running"):
+            return latest
+        return None
 
     def start(
         self,

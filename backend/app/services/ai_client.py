@@ -144,6 +144,7 @@ def call_provider(
     max_retries: int = 0,
     retry_base_seconds: float = 5.0,
     log_label: str = "ai",
+    cancel: Any = None,
 ) -> str:
     """
     Call configured AI provider using OpenAI-compatible Chat Completions format.
@@ -151,6 +152,8 @@ def call_provider(
     - openrouter: https://openrouter.ai/api/v1/chat/completions
     - routerai:   https://routerai.ru/api/v1/chat/completions
     """
+    from app.services.report_generation_gate import interruptible_sleep, raise_if_cancelled
+
     provider_norm = (provider or "openrouter").strip().lower()
     if provider_norm == "openrouter":
         url = OPENROUTER_URL
@@ -173,6 +176,7 @@ def call_provider(
     last_error: AIValidationError | None = None
 
     for attempt in range(attempts):
+        raise_if_cancelled(cancel, step=log_label)
         t0 = time.perf_counter()
         log.info(
             "AI request start label=%s provider=%s model=%s attempt=%s/%s",
@@ -193,6 +197,7 @@ def call_provider(
             )
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        raise_if_cancelled(cancel, step=log_label)
 
         if resp.status_code == 200:
             try:
@@ -224,7 +229,7 @@ def call_provider(
         if resp.status_code == 429 and attempt < attempts - 1:
             wait_s = retry_base_seconds * (2**attempt)
             log.info("AI rate limit 429, retry in %.1fs label=%s", wait_s, log_label)
-            time.sleep(wait_s)
+            interruptible_sleep(wait_s, cancel)
             continue
         break
 

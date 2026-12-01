@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     telegram_session_string: str | None = None  # Alternative to tg-auth: use pre-generated StringSession
     max_api_base: str = "https://platform-api.max.ru"
     max_bot_token: str | None = None
+    moex_ca_bundle: str | None = None
     vk_api_base: str = "https://api.vk.com/method"
     vk_api_version: str = "5.199"
     vk_access_token: str | None = None
@@ -43,7 +44,14 @@ class Settings(BaseSettings):
     reports_keep_days: int = 90
     reports_keep_count: int = 50
 
-    @field_validator("telegram_api_id", "telegram_session_string", "max_bot_token", "vk_access_token", mode="before")
+    @field_validator(
+        "telegram_api_id",
+        "telegram_session_string",
+        "max_bot_token",
+        "moex_ca_bundle",
+        "vk_access_token",
+        mode="before",
+    )
     @classmethod
     def _coerce_empty_to_none(cls, v: object) -> object:
         return _empty_str_none(v)

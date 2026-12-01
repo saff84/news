@@ -6,6 +6,7 @@ backend/*.sqlite
 frontend/node_modules/
 frontend/dist/
 .env
+certs/
 *.log
 __pycache__/
 *.py[cod]

@@ -152,7 +152,7 @@ def list_published_reports(*, limit: int = 30) -> list[dict[str, Any]]:
     return items
 
 
-def _resolve_html_path(report_id: str) -> tuple[Path, dict[str, Any]] | None:
+def _resolve_published_paths(report_id: str) -> tuple[Path, Path] | None:
     rid = (report_id or "").strip()
     if not rid:
         return None
@@ -160,40 +160,47 @@ def _resolve_html_path(report_id: str) -> tuple[Path, dict[str, Any]] | None:
     meta_path = d / f"{rid}.json"
     if not meta_path.is_file():
         return None
+    html_name = f"{rid}.html"
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("filename"):
+            html_name = str(data["filename"])
     except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    html_name = str(data.get("filename") or f"{rid}.html")
-    html_path = d / html_name
-    if not html_path.is_file():
-        return None
-    return html_path, data
+        pass
+    return meta_path, d / html_name
 
 
 def get_published_html(report_id: str) -> str | None:
-    resolved = _resolve_html_path(report_id)
-    if not resolved:
+    """Прочитать HTML опубликованного отчёта."""
+    paths = _resolve_published_paths(report_id)
+    if not paths:
         return None
-    html_path, _ = resolved
+    _, html_path = paths
+    if not html_path.is_file():
+        return None
     return html_path.read_text(encoding="utf-8")
 
 
 def update_published_html(report_id: str, html: str) -> dict[str, Any] | None:
-    """Перезаписать HTML опубликованного отчёта. Возвращает meta или None."""
-    resolved = _resolve_html_path(report_id)
-    if not resolved:
+    """Перезаписать HTML опубликованного отчёта. Meta обновляет updated_at."""
+    paths = _resolve_published_paths(report_id)
+    if not paths:
         return None
-    html_path, data = resolved
+    meta_path, html_path = paths
+    if not html_path.is_file():
+        return None
     text = html if isinstance(html, str) else str(html)
     if not text.strip():
-        raise ValueError("HTML пустой")
+        raise ValueError("Пустой HTML")
     html_path.write_text(text, encoding="utf-8")
-    data = dict(data)
-    data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    meta_path = _reports_dir() / f"{(report_id or '').strip()}.json"
-    meta_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta: dict[str, Any] = {}
+    try:
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            meta = loaded
+    except Exception:
+        meta = {"id": report_id, "filename": html_path.name, "public_path": f"/reports/{html_path.name}"}
+    meta["updated_at"] = datetime.now(timezone.utc).isoformat()
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info("updated published report html", extra={"report_id": report_id})
-    return data
+    return meta

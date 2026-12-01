@@ -8,14 +8,15 @@ from app.parsers.keyword_filter import parse_keyword_list
 
 
 def default_general_news_themes() -> list[dict[str, Any]]:
+    # Без голого «ставк»/«жиль» — иначе почти всё уезжает в первую тему.
     return [
         {
             "title": "Ипотека и ставка",
-            "keywords": ["ипотек", "ипотеч", "ключев", "ставк", "цб", "центробанк", "рефинанс"],
+            "keywords": ["ипотек", "ипотеч", "ключев", "цб", "центробанк", "рефинанс", "ключевая ставка"],
         },
         {
             "title": "Ввод жилья и строительство",
-            "keywords": ["ввод", "введен", "росстат", "жиль", "строитель", "млн м", "млн кв"],
+            "keywords": ["ввод жилья", "введен", "росстат", "млн м", "млн кв", "строительн", "сдан ", "сдача"],
         },
         {
             "title": "Законодательство и регулирование",
@@ -23,7 +24,19 @@ def default_general_news_themes() -> list[dict[str, Any]]:
         },
         {
             "title": "Рынок и цены",
-            "keywords": ["цена", "цены", "ценов", "стоимост", "продаж", "спрос", "предложен", "рынок", "новостро", "девелоп"],
+            "keywords": [
+                "цена",
+                "цены",
+                "ценов",
+                "стоимост",
+                "продаж",
+                "спрос",
+                "предложен",
+                "рынок",
+                "новостро",
+                "девелоп",
+                "аренд",
+            ],
         },
         {
             "title": "Госпрограммы и субсидии",
@@ -54,18 +67,22 @@ def _text_haystack(item: Any) -> str:
     return f"{getattr(item, 'title', '') or ''} {getattr(item, 'snippet', '') or ''}".lower()
 
 
-def _matches_keywords(haystack: str, keywords: list[str]) -> bool:
+def _keyword_score(haystack: str, keywords: list[str]) -> int:
+    """Число совпадений; длинные ключи весят больше (предпочтительнее точные фразы)."""
+    score = 0
     for kw in keywords:
-        if kw and kw in haystack:
-            return True
-    return False
+        if not kw:
+            continue
+        if kw in haystack:
+            score += 2 if len(kw) >= 6 else 1
+    return score
 
 
 def group_general_news_by_themes(
     items: list,
     themes: list[dict[str, Any]],
 ) -> list[tuple[str, list]]:
-    """Разнести общие новости по темам (первая подходящая; без ключей — «Прочее»)."""
+    """Разнести общие новости по темам (лучший score по ключам; без ключей — «Прочее»)."""
     if not items:
         return []
     normalized = normalize_general_news_themes(themes)
@@ -74,16 +91,19 @@ def group_general_news_by_themes(
 
     for n in items:
         haystack = _text_haystack(n)
-        placed = False
+        best_title: str | None = None
+        best_score = 0
         for t in normalized:
             kws = t.get("keywords") or []
             if not kws:
                 continue
-            if _matches_keywords(haystack, kws):
-                buckets[t["title"]].append(n)
-                placed = True
-                break
-        if not placed:
+            score = _keyword_score(haystack, kws)
+            if score > best_score:
+                best_score = score
+                best_title = t["title"]
+        if best_title and best_score > 0:
+            buckets[best_title].append(n)
+        else:
             buckets.setdefault(catch_all, []).append(n)
 
     return [(t["title"], buckets[t["title"]]) for t in normalized if buckets.get(t["title"])]

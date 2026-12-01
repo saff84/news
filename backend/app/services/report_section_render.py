@@ -201,6 +201,14 @@ def _flatten_theme_body(payload: dict[str, Any]) -> tuple[list[str], list[dict[s
             if st and not t.lower().startswith(st.lower()):
                 b = {**b, "text": f"{st}: {t}"}
             _add_bullet(b)
+    # ИИ иногда отдаёт только lead/closing без bullets — не теряем тему
+    if not paragraphs and not bullets:
+        lead = str(p.get("lead") or "").strip()
+        closing = str(p.get("closing") or "").strip()
+        if lead:
+            paragraphs.append(lead)
+        if closing and closing != lead:
+            paragraphs.append(closing)
     return paragraphs, bullets
 
 

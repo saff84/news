@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.core.settings import settings
 from app.integrations.moex import fetch_cny_rub_tom
 from app.models.domain import IndicatorDaily, IndicatorSeries
 
@@ -15,7 +16,7 @@ def _today_msk() -> dt.date:
 
 
 def fetch_indicator_cny_rub(db: Session) -> dict:
-    rate = fetch_cny_rub_tom()
+    rate = fetch_cny_rub_tom(ca_bundle=settings.moex_ca_bundle)
     period_date = _today_msk()
     fetched_at = dt.datetime.now(dt.timezone.utc)
 
