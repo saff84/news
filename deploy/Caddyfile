@@ -1,0 +1,17 @@
+news.sanext.ru {
+    # Keep /api in the upstream URI and preserve the original HTTPS scheme.
+    handle /api/* {
+        reverse_proxy backend:8000
+    }
+
+    handle {
+        reverse_proxy frontend:80
+    }
+
+    log
+}
+
+# Preserve paths and query strings in previously shared HTTP links.
+http://38.180.114.120 {
+    redir https://news.sanext.ru{uri} permanent
+}
