@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { ExternalLink, Trash2, X } from "lucide-react";
+import { ExternalLink, Loader2, Trash2, X } from "lucide-react";
 import { api, type CompetitorOut, type NewsItemOut, type SourceOut } from "../lib/api";
 import { useAuth } from "../state/auth";
 import { useToast } from "../state/toast";
@@ -37,6 +37,16 @@ export function NewsPage() {
   const [competitorId, setCompetitorId] = useState<string>("");
   const [offset, setOffset] = useState(0);
   const [expandedNews, setExpandedNews] = useState<NewsItemOut | null>(null);
+  const [cleanupFrom, setCleanupFrom] = useState("");
+  const [cleanupTo, setCleanupTo] = useState("");
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [cleanupPreview, setCleanupPreview] = useState<{
+    date_from: string;
+    date_to: string;
+    total_matched: number;
+    raw_files_to_remove: number;
+    raw_files_skipped: number;
+  } | null>(null);
   const limit = 30;
 
   const closeExpanded = useCallback(() => setExpandedNews(null), []);
@@ -116,6 +126,70 @@ export function NewsPage() {
     }
   };
 
+  const handlePreviewPeriodCleanup = async () => {
+    if (!accessToken || !cleanupFrom || !cleanupTo) return;
+    if (cleanupFrom > cleanupTo) {
+      push({ variant: "error", title: "Некорректный период", description: "Дата начала позже даты окончания" });
+      return;
+    }
+    setCleanupBusy(true);
+    try {
+      const result = await api.news.cleanupPeriod(accessToken, {
+        date_from: cleanupFrom,
+        date_to: cleanupTo,
+        dry_run: true,
+      });
+      setCleanupPreview({
+        date_from: cleanupFrom,
+        date_to: cleanupTo,
+        total_matched: result.total_matched,
+        raw_files_to_remove: result.raw_files_to_remove,
+        raw_files_skipped: result.raw_files_skipped,
+      });
+    } catch (e: unknown) {
+      push({ variant: "error", title: "Ошибка подсчёта", description: e instanceof Error ? e.message : "Не удалось посчитать" });
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
+  const handleDeletePeriod = async () => {
+    if (!accessToken || !isAdmin || !cleanupPreview) return;
+    if (cleanupPreview.date_from !== cleanupFrom || cleanupPreview.date_to !== cleanupTo) return;
+    const confirmed = window.confirm(
+      `Безвозвратно удалить ${cleanupPreview.total_matched} новостей за ${cleanupFrom} — ${cleanupTo}?`,
+    );
+    if (!confirmed) return;
+    setCleanupBusy(true);
+    try {
+      const result = await api.news.cleanupPeriod(accessToken, {
+        date_from: cleanupFrom,
+        date_to: cleanupTo,
+        dry_run: false,
+      });
+      setCleanupPreview(null);
+      setOffset(0);
+      await reload({ offset: 0 });
+      const details = [
+        `Удалено новостей: ${result.deleted}`,
+        `raw HTML: ${result.raw_files_deleted} файлов`,
+        result.raw_files_skipped ? `пропущено: ${result.raw_files_skipped}` : "",
+        result.raw_files_failed ? `ошибок удаления файлов: ${result.raw_files_failed}` : "",
+      ]
+        .filter(Boolean)
+        .join("; ");
+      push({
+        variant: result.raw_files_failed ? "error" : "success",
+        title: result.raw_files_failed ? "Новости удалены не полностью" : "Очистка выполнена",
+        description: details,
+      });
+    } catch (e: unknown) {
+      push({ variant: "error", title: "Ошибка очистки", description: e instanceof Error ? e.message : "Не удалось удалить новости" });
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
   return (
     <div>
       <h1 className="text-lg font-semibold">Новости</h1>
@@ -191,6 +265,80 @@ export function NewsPage() {
           Обновить
         </button>
       </div>
+
+      {isAdmin ? (
+        <section className="mt-4 rounded border border-amber-200 bg-amber-50 p-4">
+          <h2 className="text-sm font-semibold text-amber-900">Очистка новостей за период</h2>
+          <p className="mt-1 text-xs text-amber-800">
+            Отбор по календарной дате публикации UTC включительно; записи без даты публикации останутся. Связанные кластеры удаляются,
+            опубликованные отчёты сохраняются. Raw HTML удаляется только внутри хранилища приложения.
+          </p>
+          <p className="mt-1 text-xs text-amber-800">
+            Удалённое место в PostgreSQL станет доступно для повторного использования; размер файлов базы на диске автоматически не уменьшится.
+          </p>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <label className="grid gap-1 text-xs text-slate-700">
+              С
+              <input
+                type="date"
+                className="rounded border bg-white px-2 py-1.5 text-sm"
+                value={cleanupFrom}
+                onChange={(e) => {
+                  setCleanupFrom(e.target.value);
+                  setCleanupPreview(null);
+                }}
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-slate-700">
+              По
+              <input
+                type="date"
+                className="rounded border bg-white px-2 py-1.5 text-sm"
+                value={cleanupTo}
+                onChange={(e) => {
+                  setCleanupTo(e.target.value);
+                  setCleanupPreview(null);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="inline-flex items-center gap-2 rounded border border-amber-400 bg-amber-100 px-3 py-2 text-sm text-amber-900 hover:bg-amber-200 disabled:opacity-50"
+              disabled={cleanupBusy || !cleanupFrom || !cleanupTo}
+              onClick={handlePreviewPeriodCleanup}
+            >
+              {cleanupBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              Посчитать
+            </button>
+            <button
+              type="button"
+              className="inline-flex items-center gap-2 rounded bg-red-700 px-3 py-2 text-sm text-white hover:bg-red-800 disabled:opacity-50"
+              disabled={
+                cleanupBusy ||
+                !cleanupPreview ||
+                cleanupPreview.date_from !== cleanupFrom ||
+                cleanupPreview.date_to !== cleanupTo ||
+                cleanupPreview.total_matched === 0
+              }
+              onClick={handleDeletePeriod}
+            >
+              {cleanupBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+              Удалить выбранный период
+            </button>
+          </div>
+          {cleanupPreview ? (
+            <p className="mt-2 text-xs text-amber-900">
+              За {cleanupPreview.date_from} — {cleanupPreview.date_to}: к удалению{" "}
+              <b>{cleanupPreview.total_matched}</b> новостей, raw HTML-файлов:{" "}
+              <b>{cleanupPreview.raw_files_to_remove}</b>
+              {cleanupPreview.raw_files_skipped
+                ? `; отсутствующих или вне хранилища ссылок: ${cleanupPreview.raw_files_skipped}`
+                : ""}
+              . Удаление необратимо.
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       {error ? <div className="mt-3 rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700">{error}</div> : null}
 

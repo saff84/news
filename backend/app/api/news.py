@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -8,10 +9,12 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.deps import require_role
+from app.core.settings import settings
 from app.db import get_db
 from app.models.auth import Role, User
 from app.models.domain import Competitor, Developer, NewsItem
 from app.schemas.news import NewsItemListOut, NewsItemOut
+from app.services.news_cleanup import cleanup_news_period
 from app.services.news_entity_sync import sync_news_entity_links_from_sources
 
 router = APIRouter(prefix="/news", tags=["news"])
@@ -24,6 +27,22 @@ class NewsSyncEntityLinksOut(BaseModel):
     sources_touched: int
     overwrite: bool
     source_id: str | None = None
+
+
+class NewsPeriodCleanupIn(BaseModel):
+    date_from: date
+    date_to: date
+    dry_run: bool = True
+
+
+class NewsPeriodCleanupOut(BaseModel):
+    deleted: int
+    total_matched: int
+    raw_files_to_remove: int
+    raw_files_deleted: int = 0
+    raw_files_skipped: int
+    raw_files_failed: int
+    dry_run: bool
 
 
 def _competitor_names_by_ids(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
@@ -134,3 +153,25 @@ def delete_news(
         raise HTTPException(status_code=404, detail="News item not found")
     db.delete(n)
     db.commit()
+
+
+@router.post("/cleanup-period", response_model=NewsPeriodCleanupOut)
+def cleanup_news_for_period(
+    payload: NewsPeriodCleanupIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role(Role.ADMIN)),
+) -> NewsPeriodCleanupOut:
+    """Preview or delete news by inclusive publication-date range."""
+    if payload.date_from > payload.date_to:
+        raise HTTPException(status_code=422, detail="date_from must be on or before date_to")
+    try:
+        result = cleanup_news_period(
+            db,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            storage_dir=settings.storage_dir,
+            dry_run=payload.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return NewsPeriodCleanupOut(**result)

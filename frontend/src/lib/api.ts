@@ -431,6 +431,19 @@ export const api = {
     },
     delete: (accessToken: string, id: string) =>
       request<void>(`/api/news/${id}`, { method: "DELETE" }, accessToken),
+    cleanupPeriod: (
+      accessToken: string,
+      payload: { date_from: string; date_to: string; dry_run: boolean },
+    ) =>
+      request<{
+        deleted: number;
+        total_matched: number;
+        raw_files_to_remove: number;
+        raw_files_deleted: number;
+        raw_files_skipped: number;
+        raw_files_failed: number;
+        dry_run: boolean;
+      }>("/api/news/cleanup-period", { method: "POST", body: JSON.stringify(payload) }, accessToken),
     syncEntityLinks: (accessToken: string, params?: { source_id?: string; overwrite?: boolean }) => {
       const sp = new URLSearchParams();
       if (params?.source_id) sp.set("source_id", params.source_id);

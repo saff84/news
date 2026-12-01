@@ -80,6 +80,8 @@ docker compose up --build
 
 **Новости** (`news_items`): `title`, `snippet`, `content_text`, `published_at`, `url`, `source_id`, `region_ids`, `topic_tags`, `competitor_mentions`.
 
+В Admin → «Новости» можно предварительно посчитать и удалить новости за включительный диапазон календарных дат публикации UTC (`POST /api/news/cleanup-period`). Записи без `published_at` сохраняются; удаляются связанные кластеры и raw HTML-файлы только внутри `STORAGE_DIR`. Удалённое место PostgreSQL переиспользует, но физический размер файлов БД автоматически не сокращается.
+
 **Индикаторы**:
 
 - CNY→RUB (MOEX) — собирается планировщиком (~раз в час), пишется в `indicators_daily`
