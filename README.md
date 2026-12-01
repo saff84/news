@@ -105,6 +105,7 @@ docker compose up --build
   2. Кластеры: только те, у которых `primary_item_id` входит в набор новостей отчёта
   3. В каждый раздел: промпт (из `ai_config`) + сериализованные данные
   4. Ответы ИИ попадают в `processed_`* (в т.ч. `processed_clusters` при заданном `prompt_clusters`)
+- Фоновые задачи и их результаты сохраняются в `STORAGE_DIR/report_generation_jobs` и восстанавливаются после перезапуска backend; после обновления страницы интерфейс подхватывает последнюю завершённую задачу
 - **PDF/HTML**: `POST /api/reports/generate-pdf` и `POST /api/reports/generate-html` (ReportLab и шаблон HTML на бэкенде). При вызове **без** `processed_`* отчёт строится из сырых данных; после `POST /api/reports/generate` фронт может передать `processed_*` в `generate-pdf`, чтобы в файл попали те же выводы ИИ, что в превью
 - **Шапка/подвал**: из `report_config`
 

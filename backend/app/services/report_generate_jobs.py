@@ -7,11 +7,20 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
+from fastapi.encoders import jsonable_encoder
+
+from app.core.settings import settings
 from app.db import SessionLocal
 from app.services.report_generation_gate import ReportGenerationCancelled, raise_if_cancelled
 from app.services.report_generator import generate_report
+from app.services.report_job_storage import (
+    delete_report_job_snapshot,
+    load_report_job_snapshots,
+    save_report_job_snapshot,
+)
 
 log = logging.getLogger("services.report_generate_jobs")
 
@@ -84,14 +93,65 @@ class GenerateJob:
 
 
 class GenerateJobStore:
-    def __init__(self) -> None:
+    def __init__(self, storage_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, GenerateJob] = {}
         self._active_id: str | None = None
+        self._storage_dir = storage_dir or Path(settings.storage_dir) / "report_generation_jobs"
+        self._load_persisted_jobs()
+
+    def _load_persisted_jobs(self) -> None:
+        for payload in load_report_job_snapshots(self._storage_dir):
+            try:
+                status = payload.get("status")
+                if status not in ("running", "complete", "error", "cancelled"):
+                    raise ValueError(f"Unknown report job status: {status}")
+                job = GenerateJob(
+                    id=str(payload["id"]),
+                    user_id=str(payload.get("user_id") or ""),
+                    status=status,
+                    events=list(payload.get("events") or []),
+                    result=payload.get("result"),
+                    error=payload.get("error"),
+                    created_at=float(payload.get("created_at") or time.time()),
+                    params=dict(payload.get("params") or {}),
+                )
+                if job.status == "running":
+                    job.status = "error"
+                    job.error = "Backend перезапустился во время генерации; можно повторить генерацию."
+                    job.events.append(
+                        {
+                            "_seq": len(job.events),
+                            "type": "error",
+                            "message": job.error,
+                            "interrupted": True,
+                        }
+                    )
+                    self._persist(job)
+                self._jobs[job.id] = job
+            except Exception:
+                log.exception("failed to restore report generation job")
+        latest = max(self._jobs.values(), key=lambda job: job.created_at, default=None)
+        if latest:
+            self._active_id = latest.id
 
     def get(self, job_id: str) -> GenerateJob | None:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def _persist(self, job: GenerateJob) -> bool:
+        payload = job.snapshot()
+        payload["user_id"] = job.user_id
+        try:
+            save_report_job_snapshot(
+                self._storage_dir,
+                job.id,
+                jsonable_encoder(payload),
+            )
+            return True
+        except Exception:
+            log.exception("failed to persist report generation job", extra={"job_id": job.id})
+            return False
 
     def active(self) -> GenerateJob | None:
         with self._lock:
@@ -134,6 +194,15 @@ class GenerateJobStore:
             self._jobs[job_id] = job
             self._active_id = job_id
             self._prune_locked()
+        try:
+            if not self._persist(job):
+                raise RuntimeError("Не удалось сохранить фоновую задачу отчёта")
+        except Exception:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                if self._active_id == job_id:
+                    self._active_id = None
+            raise
         threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
         return job
 
@@ -160,6 +229,7 @@ class GenerateJobStore:
                 keep_ids.add(jid)
             elif jid not in keep_ids:
                 self._jobs.pop(jid, None)
+                delete_report_job_snapshot(self._storage_dir, jid)
 
     def _run_job(self, job: GenerateJob) -> None:
         db = SessionLocal()
@@ -168,6 +238,8 @@ class GenerateJobStore:
             def progress(ev: dict[str, Any]) -> None:
                 raise_if_cancelled(job.cancel, step=str(ev.get("step_id") or "progress"))
                 job.append_event(ev)
+                if not self._persist(job):
+                    raise RuntimeError("Не удалось сохранить прогресс генерации отчёта")
 
             result = generate_report(
                 db,
@@ -190,12 +262,14 @@ class GenerateJobStore:
                     result=result,
                     event={"type": "complete", "result": result},
                 )
+                self._persist(job)
         except ReportGenerationCancelled:
             job.set_terminal(
                 "cancelled",
                 error="Генерация отменена",
                 event={"type": "error", "message": "Генерация отменена", "cancelled": True},
             )
+            self._persist(job)
         except Exception as e:
             log.exception("generate job failed", extra={"job_id": job.id})
             job.set_terminal(
@@ -203,6 +277,7 @@ class GenerateJobStore:
                 error=str(e),
                 event={"type": "error", "message": str(e)},
             )
+            self._persist(job)
         finally:
             db.close()
             with self._lock:

@@ -521,7 +521,11 @@ export function ReportConfigPage() {
       const storedId = loadStoredJobId();
       const active = await api.reports.getActiveGenerateJob(accessToken);
       const job = active.job;
-      const jobId = (job?.status === "running" ? job.id : null) || (job?.id === storedId ? job.id : null) || storedId;
+      const jobId =
+        (job?.status === "running" ? job.id : null) ||
+        (job?.id === storedId ? job.id : null) ||
+        (job?.status === "complete" ? job.id : null) ||
+        storedId;
       if (!jobId) return;
 
       let snap = job && job.id === jobId ? job : null;
