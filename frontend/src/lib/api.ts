@@ -1092,6 +1092,17 @@ export const api = {
       }
       return res.blob();
     },
+    downloadPublishedPdf: async (accessToken: string, reportId: string): Promise<Blob> => {
+      const res = await fetch(resolveApiUrl(`/api/reports/published/${encodeURIComponent(reportId)}/pdf`), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) {
+        let message = `HTTP ${res.status}`;
+        try { message = (await res.json()).detail || message; } catch { /* use status */ }
+        throw new Error(message);
+      }
+      return res.blob();
+    },
     generateHtml: async (
       accessToken: string,
       params?: { date_from?: string; date_to?: string; date_range_days?: number; report_month?: string },

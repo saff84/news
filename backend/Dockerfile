@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN python -m playwright install --with-deps chromium
 
 COPY app /app/app
 COPY alembic.ini /app/alembic.ini

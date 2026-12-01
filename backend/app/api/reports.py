@@ -21,6 +21,8 @@ from app.services.report_html_builder import (
     report_chart_indicator_names,
 )
 from app.services.pdf_builder import build_report_pdf
+from app.services.published_pdf import build_published_pdf
+from app.core.settings import settings
 from app.services.report_config import get_report_config
 from app.services.report_section_settings import apply_section_filters_to_generated, parse_report_section_settings
 from app.services.report_generator import (
@@ -477,6 +479,31 @@ def list_published(
     """Список опубликованных HTML-отчётов (последние сверху)."""
     items = [ReportPublishedOut(**m) for m in list_published_reports(limit=limit)]
     return ReportPublishedListOut(items=items)
+
+
+@router.get("/published/{report_id}/pdf")
+def download_published_pdf(
+    report_id: str,
+    user: User = Depends(require_role(Role.ADMIN, Role.ANALYST, Role.VIEWER)),
+) -> Response:
+    # Validate before resolving any storage paths or forming the filename.
+    import re
+    if not re.fullmatch(r"[a-f0-9]{12}", report_id):
+        raise HTTPException(status_code=404, detail="Отчёт не найден")
+    html = get_published_html(report_id)
+    if html is None:
+        raise HTTPException(status_code=404, detail="Отчёт не найден")
+    try:
+        pdf = build_published_pdf(html, storage_dir=settings.storage_dir)
+    except BlockingIOError:
+        raise HTTPException(status_code=503, detail="Другой PDF ещё формируется. Повторите позже.", headers={"Retry-After": "10"})
+    except Exception:
+        log.exception("Published PDF generation failed", extra={"report_id": report_id})
+        raise HTTPException(status_code=500, detail="Не удалось сформировать PDF отчёта")
+    return Response(content=pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="report_{report_id}.pdf"',
+        "Cache-Control": "no-store",
+    })
 
 
 @router.delete("/published/{report_id}")

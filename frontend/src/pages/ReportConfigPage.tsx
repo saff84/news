@@ -361,6 +361,7 @@ export function ReportConfigPage() {
   const [saveBusy, setSaveBusy] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [publishedPdfBusyId, setPublishedPdfBusyId] = useState<string | null>(null);
   const [htmlBusy, setHtmlBusy] = useState(false);
   const [publishBusy, setPublishBusy] = useState(false);
   const [generateBusy, setGenerateBusy] = useState(false);
@@ -1366,6 +1367,33 @@ export function ReportConfigPage() {
                   <a href={href} target="_blank" rel="noopener noreferrer" className="text-sky-700 underline">
                     {item.public_path}
                   </a>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    disabled={publishedPdfBusyId !== null || editBusy || chartRefreshBusyId === item.id}
+                    onClick={async () => {
+                      if (!accessToken) return;
+                      setPublishedPdfBusyId(item.id);
+                      try {
+                        const blob = await api.reports.downloadPublishedPdf(accessToken, item.id);
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `report_${item.id}.pdf`;
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                      } catch (e) {
+                        window.alert(e instanceof Error ? e.message : "Не удалось скачать PDF");
+                      } finally {
+                        setPublishedPdfBusyId(null);
+                      }
+                    }}
+                  >
+                    {publishedPdfBusyId === item.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileText className="h-3 w-3" />}
+                    {publishedPdfBusyId === item.id ? "Формирование PDF…" : "Скачать PDF"}
+                  </button>
                   {isAdmin ? (
                     <>
                       <button
